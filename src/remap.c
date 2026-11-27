@@ -62,6 +62,64 @@ int remap_load(const char *id, uint32_t map[REMAP_N])
     return n;
 }
 
+void remap_load_deadzones(const char *id, uint8_t *left_pct, uint8_t *right_pct)
+{
+    char path[160], line[128];
+
+    *left_pct = 0;
+    *right_pct = 0;
+    if (!id || !*id) return;
+    snprintf(path, sizeof path, BT_MAP_DIR "/%s.map", id);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        char *hash = strchr(line, '#');
+        if (hash) *hash = 0;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = trim(line), *v = trim(eq + 1);
+        uint8_t *dst = strcmp(k, "deadzone_left") == 0  ? left_pct
+                     : strcmp(k, "deadzone_right") == 0 ? right_pct : NULL;
+        if (!dst) continue;
+        int pct = 0;
+        while (*v >= '0' && *v <= '9') pct = pct * 10 + (*v++ - '0');
+        *dst = (uint8_t)(pct > 99 ? 99 : pct);
+    }
+    fclose(f);
+    if (*left_pct || *right_pct)
+        log_line("deadzone %s: left %d%%, right %d%%", id, *left_pct, *right_pct);
+}
+
+/* Newton's square root: the payload links no libm. */
+static float dz_sqrt(float v)
+{
+    if (v <= 0.0f) return 0.0f;
+    float r = v > 1.0f ? v : 1.0f;
+    for (int i = 0; i < 16; i++) r = 0.5f * (r + v / r);
+    return r;
+}
+
+static uint8_t dz_axis(float n)
+{
+    int o = 128 + (int)(n * 127.0f + (n >= 0.0f ? 0.5f : -0.5f));
+    return (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o);
+}
+
+void deadzone_apply(uint8_t *x, uint8_t *y, int pct)
+{
+    if (pct <= 0) return;
+    if (pct > 99) pct = 99;
+    float nx = ((int)*x - 128) / 127.0f, ny = ((int)*y - 128) / 127.0f;
+    float m = dz_sqrt(nx * nx + ny * ny), d = pct / 100.0f;
+    if (m <= d) { *x = 128; *y = 128; return; }
+    float k = (m - d) / (1.0f - d);
+    if (k > 1.0f) k = 1.0f;
+    k /= m;
+    *x = dz_axis(nx * k);
+    *y = dz_axis(ny * k);
+}
+
 void remap_apply(const uint32_t map[REMAP_N], pad_state_t *st)
 {
     uint32_t known = 0, in = st->buttons, out;

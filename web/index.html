@@ -408,6 +408,14 @@
         </span>
       </div>
       <div class="remap-grid" id="remapGrid"></div>
+      <div class="remap-h" style="margin-top:16px">
+        <div><b>Stick deadzones</b>
+          <div class="h">For a drifting stick: movement inside this circle is ignored, the rest is stretched back to full range. 0 = off. Saved with the button mapping.</div></div>
+      </div>
+      <div class="remap-grid">
+        <div class="rm"><span class="n">Left stick (%)</span><input class="map" type="number" id="dzLeft" min="0" max="99" step="1" value="0" aria-label="Left stick deadzone percent"></div>
+        <div class="rm"><span class="n">Right stick (%)</span><input class="map" type="number" id="dzRight" min="0" max="99" step="1" value="0" aria-label="Right stick deadzone percent"></div>
+      </div>
     </div>
   </section>
 
@@ -733,8 +741,13 @@ function setRemapFrom(j){
     const from = k.slice(6), to = j[k];
     if (RM.includes(from) && (RM.includes(to) || to==="none") && to!==from) remap[from] = to;
   }
+  $("dzLeft").value  = dzPct(j && j.deadzone_left);
+  $("dzRight").value = dzPct(j && j.deadzone_right);
   renderRemap();
 }
+/* Stick deadzone percent, 0-99 (deadzone_left / deadzone_right in the settings file). */
+function dzPct(v){ const n = parseInt(v, 10); return n > 0 ? Math.min(99, n) : 0; }
+["dzLeft","dzRight"].forEach(id=>$(id).addEventListener("input", ()=>{ dirty = true; }));
 function renderRemap(){
   const grid = $("remapGrid");
   if (!grid.children.length){
@@ -770,6 +783,10 @@ async function saveCfg(btn){
   if (isU2Map(p)) Object.assign(body, {l4:state.l4,r4:state.r4,pl:state.pl,pr:state.pr,motion:state.motion,small_motor:state.small_motor});
   else body.small_motor = simpleSmall;
   for (const k of Object.keys(remap)) body["remap_"+k] = remap[k];
+  delete body.deadzone_left; delete body.deadzone_right;
+  const dzl = dzPct($("dzLeft").value), dzr = dzPct($("dzRight").value);
+  if (dzl) body.deadzone_left = String(dzl);
+  if (dzr) body.deadzone_right = String(dzr);
   if (btn) btn.disabled = true;
   try {
     const r = await fetch("/api/mapping/"+macId(cfgMac),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});

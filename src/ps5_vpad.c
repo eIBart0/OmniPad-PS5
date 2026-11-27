@@ -893,15 +893,27 @@ void vpad_set_remap(int slot, const uint32_t *map)
     g_remap_on[slot] = on;
 }
 
+static volatile uint8_t g_dz_left[MAX_SLOTS], g_dz_right[MAX_SLOTS];
+
+void vpad_set_deadzones(int slot, int left_pct, int right_pct)
+{
+    if (slot < 0 || slot >= MAX_SLOTS) return;
+    g_dz_left[slot]  = (uint8_t)(left_pct  < 0 ? 0 : left_pct  > 99 ? 99 : left_pct);
+    g_dz_right[slot] = (uint8_t)(right_pct < 0 ? 0 : right_pct > 99 ? 99 : right_pct);
+}
+
 static void vpad_update_internal(int slot, const pad_state_t *st, int notify_shellui, int fresh_input)
 {
     if (!st || slot < 0 || slot >= MAX_SLOTS) return;
 
     /* User overrides on top of the auto-detected layout (remap.h). */
     pad_state_t remapped;
-    if (g_remap_on[slot]) {
+    int dz_l = g_dz_left[slot], dz_r = g_dz_right[slot];
+    if (g_remap_on[slot] || dz_l || dz_r) {
         remapped = *st;
-        remap_apply(g_remap[slot], &remapped);
+        if (g_remap_on[slot]) remap_apply(g_remap[slot], &remapped);
+        deadzone_apply(&remapped.lx, &remapped.ly, dz_l);
+        deadzone_apply(&remapped.rx, &remapped.ry, dz_r);
         st = &remapped;
     }
 

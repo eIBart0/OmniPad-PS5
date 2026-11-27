@@ -208,6 +208,9 @@ static void bt_apply_remap(int slot, const unsigned char mac[6])
     snprintf(id, sizeof id, "%02X%02X%02X%02X%02X%02X", mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
     remap_load(id, map);
     vpad_set_remap(slot, map);
+    uint8_t dz_l, dz_r;
+    remap_load_deadzones(id, &dz_l, &dz_r);
+    vpad_set_deadzones(slot, dz_l, dz_r);
 }
 
 static void on_connect(void *ud, int slot, const pad_info *info)

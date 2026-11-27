@@ -40,6 +40,8 @@ void vpad_update(int slot, const pad_state_t *st);
 /* Button overrides for a slot (remap.h); NULL or identity turns them off.
  * Set by the BT and USB code whenever a pad takes the slot. */
 void vpad_set_remap(int slot, const uint32_t *map);
+/* Stick deadzones for a slot in percent (remap.h); 0 turns one off. */
+void vpad_set_deadzones(int slot, int left_pct, int right_pct);
 /* Latch a level without synthesizing an additional ShellUI click. */
 void vpad_update_level(int slot, const pad_state_t *st);
 void vpad_update_cached_level(int slot, const pad_state_t *st);

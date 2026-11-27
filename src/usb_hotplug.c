@@ -83,6 +83,9 @@ static void usb_apply_remap(int slot, uint16_t vid, uint16_t pid)
     snprintf(id, sizeof id, "USB_%04X_%04X", vid, pid);
     remap_load(id, map);
     vpad_set_remap(slot, map);
+    uint8_t dz_l, dz_r;
+    remap_load_deadzones(id, &dz_l, &dz_r);
+    vpad_set_deadzones(slot, dz_l, dz_r);
 }
 
 static int usb_read_small_motor(uint16_t vid, uint16_t pid)
