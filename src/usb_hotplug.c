@@ -581,9 +581,17 @@ static void *usb_reader_worker(void *arg)
     long last_led_time = 0;
     long last_log_t = 0;
     int consecutive_errors = 0;
-    long err_burst_start = 0;   /* when the current run of read errors began */
-    long err_log_at = 0;        /* read-error log lines: at most one a second */
-    int err_bursts_quiet = 0;   /* bursts not logged because of that limit */
+    /* Read-error runs. The first line of a run is logged at most once a
+     * second; a logged run always gets its end line too. Runs that were not
+     * logged are summed into the next logged line. */
+    long err_burst_start = 0;   /* when the current run began */
+    long err_log_at = 0;        /* when a run start was last logged */
+    int err_burst_logged = 0;   /* the current run's start was logged */
+    int gone_errors = 0;        /* consecutive ENXIO/ENODEV errors */
+    long burst_out_ago = -1;    /* last OUT send before the run: ms before it, */
+    int burst_out_r = 0, burst_out_errno = 0; /* result and errno */
+    int quiet_runs = 0, quiet_errors = 0;
+    long quiet_max_ms = 0;
     const int use_ps_hold = (dev->type == CTRL_GAMESIR_G7PRO);
     const long hold_timeout_ms = dev->stale_timeout_ms;
     omni_ps_chord_hold_t ps_hold = {0};
@@ -709,12 +717,17 @@ static void *usb_reader_worker(void *arg)
 
         /* Any pass without an error ends a run of read errors. */
         if (n >= 0 && consecutive_errors > 0) {
-            if (cur_time - err_log_at >= 1000) {
-                err_log_at = cur_time;
+            long run_ms = cur_time - err_burst_start;
+            if (err_burst_logged) {
                 log_line("usb_hotplug: slot %d recovered after %d read errors in %ld ms",
-                         dev->slot, consecutive_errors, cur_time - err_burst_start);
+                         dev->slot, consecutive_errors, run_ms);
+            } else {
+                quiet_runs++;
+                quiet_errors += consecutive_errors;
+                if (run_ms > quiet_max_ms) quiet_max_ms = run_ms;
             }
             consecutive_errors = 0;
+            gone_errors = 0;
         }
 
         if (n > 0) {
@@ -791,28 +804,32 @@ static void *usb_reader_worker(void *arg)
         } else if (n < 0) {
             if (consecutive_errors++ == 0) {
                 err_burst_start = cur_time;
-                if (cur_time - err_log_at >= 1000) {
-                    err_log_at = cur_time;
 #ifdef __PROSPERO__
-                    log_line("usb_hotplug: slot %d read error: %s errno %d; last OUT %ld ms before -> %d (errno %d); %d short bursts not logged",
-                             dev->slot, read_op, read_errno,
-                             prev_out_at ? cur_time - prev_out_at : -1L, prev_out_r, prev_out_errno,
-                             err_bursts_quiet);
-#else
-                    log_line("usb_hotplug: slot %d read error: %s errno %d", dev->slot, read_op, read_errno);
+                burst_out_ago = prev_out_at ? cur_time - prev_out_at : -1L;
+                burst_out_r = prev_out_r;
+                burst_out_errno = prev_out_errno;
 #endif
-                    err_bursts_quiet = 0;
-                } else {
-                    err_bursts_quiet++;
+                err_burst_logged = (cur_time - err_log_at >= 1000);
+                if (err_burst_logged) {
+                    err_log_at = cur_time;
+                    log_line("usb_hotplug: slot %d read error: %s errno %d; last OUT %ld ms before -> %d (errno %d); since last logged: %d unlogged runs, %d errors, longest %ld ms",
+                             dev->slot, read_op, read_errno,
+                             burst_out_ago, burst_out_r, burst_out_errno,
+                             quiet_runs, quiet_errors, quiet_max_ms);
+                    quiet_runs = quiet_errors = 0;
+                    quiet_max_ms = 0;
                 }
             }
-            /* A removed device fails every call with ENXIO/ENODEV: stop now.
-             * Anything else may pass, so keep re-arming for up to 1 s. The
-             * last input stays held meanwhile (USB slots have no auto-neutral). */
-            int gone = (read_errno == ENXIO || read_errno == ENODEV);
-            if (gone || cur_time - err_burst_start >= 1000) {
-                log_line("usb_hotplug: slot %d disconnected (%d read errors over %ld ms, %s errno %d) — terminating reader",
-                         dev->slot, consecutive_errors, cur_time - err_burst_start, read_op, read_errno);
+            /* A removed device fails every call with ENXIO/ENODEV. 50 of them
+             * in a row stop the reader, as any 50 errors did before. Other
+             * errors may pass, so keep re-arming for up to 1 s. The last
+             * input stays held meanwhile (USB slots have no auto-neutral). */
+            if (read_errno == ENXIO || read_errno == ENODEV) gone_errors++;
+            else gone_errors = 0;
+            if (gone_errors >= 50 || cur_time - err_burst_start >= 1000) {
+                log_line("usb_hotplug: slot %d disconnected (%d read errors over %ld ms, %s errno %d; last OUT %ld ms before the run -> %d (errno %d)) — terminating reader",
+                         dev->slot, consecutive_errors, cur_time - err_burst_start, read_op, read_errno,
+                         burst_out_ago, burst_out_r, burst_out_errno);
                 dev->stop_thread = 1;
                 break;
             }
