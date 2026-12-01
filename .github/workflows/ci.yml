@@ -49,3 +49,16 @@ jobs:
           print(len(blocks), 'script blocks')
           EOF
           for f in build/page_*.js; do node --check "$f"; done
+
+      # Test branch only: a labelled build to try on the PS5
+      - name: Test ELF
+        env:
+          PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+        run: |
+          make -f ps5.mk VERSION=1.7.2-test-deadzones BUILD_NUM=9001
+          cp dist/OmniPad-CE-1.7.2-test-deadzones-b9001.elf dist/OmniPad-CE-b9001-test-deadzones.elf
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OmniPad-CE-b9001-test-deadzones
+          path: dist/OmniPad-CE-b9001-test-deadzones.elf
