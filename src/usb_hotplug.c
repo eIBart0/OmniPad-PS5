@@ -59,6 +59,14 @@ typedef struct {
     uint32_t              fs_len[4];
     uint8_t               rx_buf[64];
     uint8_t               tx_buf[64];
+    /* Diagnostics for read errors: the failing call and its errno, the
+     * last OUT send, and when a bad IN status was last logged. */
+    int                   err_no;
+    const char           *err_op;
+    long                  out_at;
+    int                   out_r;
+    int                   out_errno;
+    long                  in_status_log_at;
 #else
     int                   ep_fd[6];
 #endif
@@ -293,6 +301,16 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     return 1;
 }
 
+/* A failed IN transfer (stall, I/O error) is not an ioctl error, so it is
+ * otherwise invisible in the log. At most one line a second. */
+static void log_in_status(usb_slot_device_t *dev, int status)
+{
+    long now = now_ms();
+    if (now - dev->in_status_log_at < 1000) return;
+    dev->in_status_log_at = now;
+    log_line("usb_hotplug: slot %d IN transfer status %d", dev->slot, status);
+}
+
 static int usb_fs_recv_packet(usb_slot_device_t *dev, uint8_t *buffer, uint32_t length, int timeout_ms)
 {
     (void)timeout_ms;
@@ -309,6 +327,7 @@ static int usb_fs_recv_packet(usb_slot_device_t *dev, uint8_t *buffer, uint32_t 
             memcpy(buffer, dev->rx_buf, n);
             return (int)n;
         }
+        log_in_status(dev, ep->status);
         return 0;
     }
 
@@ -321,7 +340,12 @@ static int usb_fs_recv_packet(usb_slot_device_t *dev, uint8_t *buffer, uint32_t 
         memset(&start, 0, sizeof(start));
         start.ep_index = dev->in_index;
         if (ioctl(dev->fd, USB_FS_START, &start) != 0) {
-            if (errno != EBUSY) return -1;
+            int e = errno;
+            if (e != EBUSY) {
+                dev->err_no = e;
+                dev->err_op = "IN START";
+                return -1;
+            }
         }
         dev->in_armed = 1;
     }
@@ -344,11 +368,15 @@ static int usb_fs_recv_packet(usb_slot_device_t *dev, uint8_t *buffer, uint32_t 
                 memcpy(buffer, dev->rx_buf, n);
                 return (int)n;
             }
+            log_in_status(dev, ep->status);
             return 0;
         }
-        if (errno == EBUSY || errno == ETIMEDOUT || errno == EAGAIN) {
+        int e = errno;
+        if (e == EBUSY || e == ETIMEDOUT || e == EAGAIN) {
             /* Transfer still in progress or waiting for packet — continue select loop */
         } else {
+            dev->err_no = e;
+            dev->err_op = "COMPLETE (IN wait)";
             dev->in_armed = 0;
             return -1;
         }
@@ -366,9 +394,11 @@ static int usb_fs_recv_packet(usb_slot_device_t *dev, uint8_t *buffer, uint32_t 
     return 0;
 }
 
-static int usb_fs_send_packet(usb_slot_device_t *dev, const uint8_t *buffer, uint32_t length, int timeout_ms)
+/* *err gets the errno of a failed ioctl, or 0 for a timeout or bad status. */
+static int usb_fs_send_once(usb_slot_device_t *dev, const uint8_t *buffer, uint32_t length,
+                            int timeout_ms, int *err)
 {
-    if (!dev->use_fs || !dev->has_out) return -1;
+    *err = 0;
     struct usb_fs_endpoint *ep = &dev->endpoints[dev->out_index];
     uint32_t send_len = length > 64 ? 64 : length;
     memcpy(dev->tx_buf, buffer, send_len);
@@ -379,7 +409,7 @@ static int usb_fs_send_packet(usb_slot_device_t *dev, const uint8_t *buffer, uin
     memset(&start, 0, sizeof(start));
     start.ep_index = dev->out_index;
     if (ioctl(dev->fd, USB_FS_START, &start) != 0) {
-        if (errno != EBUSY) return -1;
+        if (errno != EBUSY) { *err = errno; return -1; }
     }
 
     int spins = timeout_ms / 5 + 1;
@@ -397,10 +427,21 @@ static int usb_fs_send_packet(usb_slot_device_t *dev, const uint8_t *buffer, uin
             }
             return (ep->status == USB_ERR_NORMAL_COMPLETION || ep->status == USB_ERR_SHORT_XFER) ? (int)send_len : -1;
         }
-        if (errno != EBUSY) return -1;
+        if (errno != EBUSY) { *err = errno; return -1; }
         usleep(4000);
     }
     return -1;
+}
+
+static int usb_fs_send_packet(usb_slot_device_t *dev, const uint8_t *buffer, uint32_t length, int timeout_ms)
+{
+    if (!dev->use_fs || !dev->has_out) return -1;
+    int err;
+    int r = usb_fs_send_once(dev, buffer, length, timeout_ms, &err);
+    dev->out_at = now_ms();
+    dev->out_r = r;
+    dev->out_errno = err;
+    return r;
 }
 
 static void ack_gip_packet(usb_slot_device_t *dev, const uint8_t *report, int count)
@@ -540,6 +581,9 @@ static void *usb_reader_worker(void *arg)
     long last_led_time = 0;
     long last_log_t = 0;
     int consecutive_errors = 0;
+    long err_burst_start = 0;   /* when the current run of read errors began */
+    long err_log_at = 0;        /* read-error log lines: at most one a second */
+    int err_bursts_quiet = 0;   /* bursts not logged because of that limit */
     const int use_ps_hold = (dev->type == CTRL_GAMESIR_G7PRO);
     const long hold_timeout_ms = dev->stale_timeout_ms;
     omni_ps_chord_hold_t ps_hold = {0};
@@ -632,9 +676,19 @@ static void *usb_reader_worker(void *arg)
 #endif
 
         int n = 0;
+        int read_errno = 0;
+        const char *read_op = "read";
 #ifdef __PROSPERO__
+        /* The last OUT send before this read, for the error log (the rumble
+         * send below would overwrite it). */
+        long prev_out_at = dev->out_at;
+        int prev_out_r = dev->out_r, prev_out_errno = dev->out_errno;
         if (dev->use_fs) {
             n = usb_fs_recv_packet(dev, report, sizeof(report), 0);
+            if (n < 0) {
+                read_errno = dev->err_no;
+                if (dev->err_op) read_op = dev->err_op;
+            }
             if (n > 0 && is_xbox_one) {
                 ack_gip_packet(dev, report, n);
             }
@@ -653,8 +707,17 @@ static void *usb_reader_worker(void *arg)
         }
 #endif
 
-        if (n > 0) {
+        /* Any pass without an error ends a run of read errors. */
+        if (n >= 0 && consecutive_errors > 0) {
+            if (cur_time - err_log_at >= 1000) {
+                err_log_at = cur_time;
+                log_line("usb_hotplug: slot %d recovered after %d read errors in %ld ms",
+                         dev->slot, consecutive_errors, cur_time - err_burst_start);
+            }
             consecutive_errors = 0;
+        }
+
+        if (n > 0) {
 #ifdef __PROSPERO__
             if (is_switch && n >= 2 && report[0] == 0x81 &&
                 sw_step < 4 && report[1] == sw_commands[sw_step]) {
@@ -726,13 +789,34 @@ static void *usb_reader_worker(void *arg)
                          dev->slot, n, report[0], report[1], report[2], report[3], report[4], report[5]);
             }
         } else if (n < 0) {
-            consecutive_errors++;
-            if (consecutive_errors >= 50) {
-                log_line("usb_hotplug: slot %d disconnected (read error n=%d, errs=%d) — terminating reader",
-                         dev->slot, n, consecutive_errors);
+            if (consecutive_errors++ == 0) {
+                err_burst_start = cur_time;
+                if (cur_time - err_log_at >= 1000) {
+                    err_log_at = cur_time;
+#ifdef __PROSPERO__
+                    log_line("usb_hotplug: slot %d read error: %s errno %d; last OUT %ld ms before -> %d (errno %d); %d short bursts not logged",
+                             dev->slot, read_op, read_errno,
+                             prev_out_at ? cur_time - prev_out_at : -1L, prev_out_r, prev_out_errno,
+                             err_bursts_quiet);
+#else
+                    log_line("usb_hotplug: slot %d read error: %s errno %d", dev->slot, read_op, read_errno);
+#endif
+                    err_bursts_quiet = 0;
+                } else {
+                    err_bursts_quiet++;
+                }
+            }
+            /* A removed device fails every call with ENXIO/ENODEV: stop now.
+             * Anything else may pass, so keep re-arming for up to 1 s. The
+             * last input stays held meanwhile (USB slots have no auto-neutral). */
+            int gone = (read_errno == ENXIO || read_errno == ENODEV);
+            if (gone || cur_time - err_burst_start >= 1000) {
+                log_line("usb_hotplug: slot %d disconnected (%d read errors over %ld ms, %s errno %d) — terminating reader",
+                         dev->slot, consecutive_errors, cur_time - err_burst_start, read_op, read_errno);
                 dev->stop_thread = 1;
                 break;
             }
+            usleep(2000); /* back off; IN is re-armed on the next pass */
         } else if (cur_time - last_data_time > 3000 && cur_time - last_log_t > 3000) {
             last_log_t = cur_time;
 #ifdef __PROSPERO__
